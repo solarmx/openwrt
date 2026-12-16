@@ -16,8 +16,14 @@
 # A valid image whose JSON does not parse, or that carries no SSH keys, is
 # treated like corrupt for SSH: no key, never the provisioning key.
 #
-# On NAND dropbear never starts, whatever the state. Root has no usable
-# password in any state.
+# On NAND dropbear starts only on a dev unit: a valid image whose payload
+# carries "dev" as the JSON boolean true and at least one SSH key. It is then
+# key-only on lan with exactly those keys, as on NOR. Otherwise NAND has no
+# SSH. Root has no usable password in any state.
+#
+# The payload's `wifi` is the LAN AP's factory default and goes only to
+# wireless.default_radio1. The devices AP (default_radio0) belongs to the
+# controller and is never touched here.
 #
 # Secrets never reach argv (visible in ps): the JSON reaches jsonfilter on
 # stdin, and every UCI value reaches uci through `uci batch` on stdin.
@@ -90,6 +96,36 @@ json_get() {
 	printf '%s' "$json" | jsonfilter -e "$1" 2>/dev/null
 }
 
+# json_type EXPR: prints jsonfilter's type name (boolean, string, ...) of it.
+json_type() {
+	printf '%s' "$json" | jsonfilter -t "$1" 2>/dev/null
+}
+
+# Succeeds only for "dev": true. The type is checked too, because jsonfilter
+# prints the string "true" exactly like the boolean.
+is_dev_unit() {
+	[ "$state" = valid ] && [ "$(json_type '@.dev')" = boolean ] &&
+		[ "$(json_get '@.dev')" = true ]
+}
+
+# Enables dropbear only once every key-only setting has verifiably taken; the
+# shipped /etc/config/dropbear is already closed, this keeps it that way.
+enable_key_only_ssh() {
+	if uci_set_verified 'dropbear.@dropbear[0].PasswordAuth' 'off' &&
+		uci_set_verified 'dropbear.@dropbear[0].RootPasswordAuth' 'off' &&
+		uci_set_verified 'dropbear.@dropbear[0].DirectInterface' 'lan'; then
+		uci_set_verified 'dropbear.@dropbear[0].enable' '1'
+	else
+		crit "dropbear is not key-only on lan; leaving it disabled"
+		uci_set_verified 'dropbear.@dropbear[0].enable' '0'
+	fi
+}
+
+disable_ssh() {
+	uci_set_verified 'dropbear.@dropbear[0].enable' '0'
+	install_auth_keys < /dev/null
+}
+
 # Tells "booted from an initramfs" from "booted the NAND rootfs": in an
 # initramfs the last "/" in the mount table is rootfs or tmpfs; on NAND it is
 # the overlay. The initramfs is normally the NOR recovery system, but it is
@@ -139,18 +175,9 @@ json=''
 [ "$state" = valid ] && json="$(sm_secrets_json "$dev")"
 [ "$state" = corrupt ] && crit "factory-secrets is unreadable or corrupt; failing closed"
 
-# --- Concern 5: SSH exists only on NOR, key-only -----------------------------
+# --- Concern 5: SSH on NOR and on NAND dev units, key-only -------------------
 if [ "$(boot_medium)" = nor ]; then
-	# Enabled only once every key-only setting has verifiably taken; the
-	# shipped /etc/config/dropbear is already closed, this keeps it that way.
-	if uci_set_verified 'dropbear.@dropbear[0].PasswordAuth' 'off' &&
-		uci_set_verified 'dropbear.@dropbear[0].RootPasswordAuth' 'off' &&
-		uci_set_verified 'dropbear.@dropbear[0].DirectInterface' 'lan'; then
-		uci_set_verified 'dropbear.@dropbear[0].enable' '1'
-	else
-		crit "dropbear is not key-only on lan; leaving it disabled"
-		uci_set_verified 'dropbear.@dropbear[0].enable' '0'
-	fi
+	enable_key_only_ssh
 	case "$state" in
 	empty)
 		if [ -s "$PROV_KEY" ]; then
@@ -173,38 +200,46 @@ if [ "$(boot_medium)" = nor ]; then
 		install_auth_keys < /dev/null
 		;;
 	esac
+elif is_dev_unit; then
+	keys="$(json_get '@.ssh_keys[*]')" || keys=''
+	if [ -n "$keys" ]; then
+		enable_key_only_ssh
+		printf '%s\n' "$keys" | install_auth_keys
+	else
+		crit "dev unit's factory-secrets carries no SSH keys; SSH stays off on NAND"
+		disable_ssh
+	fi
 else
-	uci_set_verified 'dropbear.@dropbear[0].enable' '0'
-	install_auth_keys < /dev/null
+	disable_ssh
 fi
 
-# --- Concern 6: WiFi credentials come from the secrets, or the APs stay down -
-sections="$(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p')"
+# --- Concern 6: LAN AP credentials come from the secrets, or it stays down ---
+LAN_AP='wireless.default_radio1'
 ssid=''; wkey=''
 if [ "$state" = valid ]; then
 	ssid="$(json_get '@.wifi.ssid')" || ssid=''
 	wkey="$(json_get '@.wifi.key')" || wkey=''
 	if [ -z "$ssid" ] || [ -z "$wkey" ]; then
-		crit "factory-secrets has no complete WiFi credentials; APs stay down"
+		crit "factory-secrets has no complete WiFi credentials; LAN AP stays down"
 		ssid=''; wkey=''
 	elif ! valid_ssid "$ssid"; then
-		crit "factory-secrets WiFi SSID is not 1-32 bytes without control characters; APs stay down"
+		crit "factory-secrets WiFi SSID is not 1-32 bytes without control characters; LAN AP stays down"
 		ssid=''; wkey=''
 	elif ! valid_psk "$wkey"; then
-		crit "factory-secrets WiFi key is not 8-63 printable ASCII or 64 hex digits; APs stay down"
+		crit "factory-secrets WiFi key is not 8-63 printable ASCII or 64 hex digits; LAN AP stays down"
 		ssid=''; wkey=''
 	fi
 fi
-for section in $sections; do
-	if [ -n "$wkey" ]; then
-		uci_set_verified "wireless.$section.ssid" "$ssid"
-		uci_set_verified "wireless.$section.key" "$wkey"
-		uci_set_verified "wireless.$section.encryption" 'psk2'
-		uci_set_verified "wireless.$section.disabled" '0'
-	else
-		uci_set_verified "wireless.$section.disabled" '1'
-	fi
-done
+if [ "$(uci -q get "$LAN_AP")" != wifi-iface ]; then
+	crit "$LAN_AP is not a wifi-iface section; LAN WiFi left unconfigured"
+elif [ -n "$wkey" ]; then
+	uci_set_verified "$LAN_AP.ssid" "$ssid"
+	uci_set_verified "$LAN_AP.key" "$wkey"
+	uci_set_verified "$LAN_AP.encryption" 'psk2'
+	uci_set_verified "$LAN_AP.disabled" '0'
+else
+	uci_set_verified "$LAN_AP.disabled" '1'
+fi
 
 [ "$failed" = 0 ] || exit 1
 exit 0

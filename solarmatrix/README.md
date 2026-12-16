@@ -218,13 +218,19 @@ The posture, applied before dropbear (`START=19`) binds a socket:
 
 | Boot medium | `factory-secrets` | SSH |
 |---|---|---|
-| NAND | any | dropbear disabled, `authorized_keys` empty |
+| NAND | `valid` with `"dev": true` and at least one key | key-only on `lan`; `authorized_keys` = the payload's `ssh_keys` |
+| NAND | `valid` with `"dev": true` and no keys | dropbear disabled, `authorized_keys` empty, logged at `daemon.crit` |
+| NAND | anything else | dropbear disabled, `authorized_keys` empty |
 | NOR | `empty` | key-only on `lan`; `authorized_keys` = the provisioning key |
 | NOR | `valid` | key-only on `lan`; `authorized_keys` = the payload's `ssh_keys` |
 | NOR | `corrupt`, or `valid` with no keys or JSON that does not parse | key-only on `lan`, `authorized_keys` empty, logged at `daemon.crit` |
 
-On NOR, dropbear is enabled only after the key-only settings have verifiably
-taken; otherwise it stays disabled. An unprovisioned unit whose image lacks
+`dev` counts only as the JSON boolean `true`: `false`, the string `"true"`, `1`
+or a missing `dev` leave NAND without SSH. On NAND the provisioning key is never
+installed, whatever the state.
+
+On NOR and on a NAND dev unit, dropbear is enabled only after the key-only
+settings have verifiably taken; otherwise it stays disabled. An unprovisioned unit whose image lacks
 `provisioning.pub` gets an empty `authorized_keys`, logged at `daemon.crit`.
 
 The script tells NOR from NAND by the last `/` entry in `/proc/mounts`: `rootfs`
@@ -239,11 +245,16 @@ no password (the other lines are untouched, and the temp file is created
 `0600`), and `system.@system[0].ttylogin=1` is set. `uhttpd` is disabled if
 present, because it binds `0.0.0.0` and cannot be restricted to the LAN.
 
-WiFi: with a `valid` state, every `wifi-iface` gets the payload's `ssid` and
-`key`, `encryption=psk2` and `disabled=0`, provided the SSID is 1–32 bytes with
-no control characters and the key is 8–63 printable ASCII characters or exactly
-64 hex digits. Otherwise every AP is set to `disabled=1`, and a rejected value
-is logged at `daemon.crit`.
+WiFi: the payload's `wifi` is the factory default of the LAN AP,
+`wireless.default_radio1`, and nothing else. With a `valid` state it gets the
+payload's `ssid` and `key`, `encryption=psk2` and `disabled=0`, provided the
+SSID is 1–32 bytes with no control characters and the key is 8–63 printable
+ASCII characters or exactly 64 hex digits. Otherwise only `default_radio1` is
+set to `disabled=1`, and a rejected value is logged at `daemon.crit`. A
+firmware without a `default_radio1` `wifi-iface` section is logged at
+`daemon.crit` and no wireless section is changed. The devices WiFi
+(`default_radio0`, 2.4 GHz, hidden) belongs to the controller; the script
+never touches it.
 
 Secrets never reach argv, where `ps` would show them: the JSON reaches
 `jsonfilter` on stdin, and each UCI value reaches `uci batch` on stdin. Values

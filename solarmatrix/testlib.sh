@@ -58,15 +58,17 @@ make_empty_secrets() {
 
 # A stand-in for OpenWrt's jsonfilter supporting the forms the scripts use:
 #   jsonfilter -s JSON -e '@.a.b'   and   jsonfilter -s JSON -e '@.list[*]'
+# -t EXPR prints the type instead, with real jsonfilter's names; non-string
+# scalars print as JSON (true, not True), as real jsonfilter does.
 install_fake_jsonfilter() {
     cat > "$1/jsonfilter" <<'PY'
 #!/usr/bin/env python3
 import json, sys
-args, src, expr, i = sys.argv[1:], None, None, 0
+args, src, expr, mode, i = sys.argv[1:], None, None, 'e', 0
 while i < len(args):
     if args[i] == '-s': src = args[i + 1]; i += 2
     elif args[i] == '-i': src = open(args[i + 1]).read(); i += 2
-    elif args[i] == '-e': expr = args[i + 1]; i += 2
+    elif args[i] in ('-e', '-t'): mode = args[i][1]; expr = args[i + 1]; i += 2
     else: i += 1
 try:
     node = json.loads(src)
@@ -80,15 +82,24 @@ for part in [p for p in path.split('.') if p]:
     if not isinstance(node, dict) or part not in node:
         sys.exit(1)
     node = node[part]
+def type_name(v):
+    if v is None: return 'null'
+    if isinstance(v, bool): return 'boolean'
+    if isinstance(v, int): return 'int'
+    if isinstance(v, float): return 'double'
+    if isinstance(v, str): return 'string'
+    return 'array' if isinstance(v, list) else 'object'
+def show(v):
+    if mode == 't': print(type_name(v))
+    elif isinstance(v, str): print(v)
+    elif v is not None: print(json.dumps(v))
 if star:
     if not isinstance(node, list) or not node:
         sys.exit(1)
     for v in node:
-        print(v)
-elif isinstance(node, (dict, list)):
-    print(json.dumps(node))
+        show(v)
 else:
-    print(node)
+    show(node)
 PY
     chmod 755 "$1/jsonfilter"
 }

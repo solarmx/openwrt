@@ -100,10 +100,22 @@ run_boot() {
         SOLARMATRIX_PROVISIONING_KEY="$t/provisioning.pub" "$@" sh "$SCRIPT" )
 }
 
-wifi_sections() { printf 'wireless.default_radio0=wifi-iface\nwireless.default_radio1=wifi-iface\n' >> "$1/uci.state"; }
+# The devices AP (default_radio0) belongs to the controller: it is seeded with
+# the controller's settings so a test can prove the script never touches it.
+DEVICES_AP='wireless.default_radio0=wifi-iface
+wireless.default_radio0.ssid=SM-devices
+wireless.default_radio0.key=devices-key
+wireless.default_radio0.hidden=1
+wireless.default_radio0.disabled=0'
+wifi_sections() { printf '%s\nwireless.default_radio1=wifi-iface\n' "$DEVICES_AP" >> "$1/uci.state"; }
+# assert_devices_ap_untouched DIR MSG
+assert_devices_ap_untouched() {
+    assert_eq "$DEVICES_AP" "$(grep '^wireless\.default_radio0[.=]' "$1/uci.state")" "$2"
+    assert_not_contains 'default_radio0' "$(cat "$1/argv.log")" "$2 (never addressed)"
+}
 
 # --- Case 1: NAND never starts dropbear, even when provisioned ---
-CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$KEYS_JSON"
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$KEYS_JSON"; wifi_sections "$T"
 RC=0; run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || RC=$?
 assert_eq 0 "$RC" "case 1: exits 0"
 assert_contains 'dropbear.@dropbear[0].enable=0' "$(cat "$T/uci.state")" "case 1: dropbear disabled on NAND"
@@ -111,7 +123,7 @@ assert_eq '' "$(cat "$T/etc/dropbear/authorized_keys")" "case 1: no keys on NAND
 rm -rf "$T"
 
 # --- Case 2: NOR, unprovisioned: only the provisioning key ---
-CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
 RC=0; run_boot "$T" "$MOUNTS_NOR" >/dev/null 2>&1 || RC=$?
 STATE="$(cat "$T/uci.state")"
 assert_eq 0 "$RC" "case 2: exits 0"
@@ -123,7 +135,7 @@ assert_eq 'ssh-ed25519 PPPP provisioning' "$(cat "$T/etc/dropbear/authorized_key
 rm -rf "$T"
 
 # --- Case 3: NOR, provisioned: the unit's own keys, not the provisioning key ---
-CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$KEYS_JSON"
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$KEYS_JSON"; wifi_sections "$T"
 RC=0; run_boot "$T" "$MOUNTS_NOR" >/dev/null 2>&1 || RC=$?
 KEYS="$(cat "$T/etc/dropbear/authorized_keys")"
 assert_eq 0 "$RC" "case 3: exits 0"
@@ -138,8 +150,8 @@ RC=0; run_boot "$T" "$MOUNTS_NOR" >/dev/null 2>&1 || RC=$?
 assert_nonzero "$RC" "case 4: exits non-zero"
 assert_eq '' "$(cat "$T/etc/dropbear/authorized_keys")" "case 4: no key accepted"
 assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 4: logged at daemon.crit"
-assert_contains 'wireless.default_radio0.disabled=1' "$(cat "$T/uci.state")" "case 4: APs down"
-assert_contains 'wireless.default_radio1.disabled=1' "$(cat "$T/uci.state")" "case 4: both APs down"
+assert_contains 'wireless.default_radio1.disabled=1' "$(cat "$T/uci.state")" "case 4: LAN AP down"
+assert_devices_ap_untouched "$T" "case 4: devices AP untouched"
 rm -rf "$T"
 
 # --- Case 5: NOR, provisioned with zero keys: no fallback to the provisioning key ---
@@ -161,7 +173,7 @@ assert_eq 2 "$(wc -l < "$T/shadow" | tr -d ' ')" "case 6: no lines added or lost
 rm -rf "$T"
 
 # --- Case 7: ttylogin forced on; NAND unprovisioned has no SSH either ---
-CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
 RC=0; run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || RC=$?
 assert_eq 0 "$RC" "case 7: exits 0"
 assert_contains 'system.@system[0].ttylogin=1' "$(cat "$T/uci.state")" "case 7: ttylogin=1"
@@ -169,24 +181,24 @@ assert_contains 'dropbear.@dropbear[0].enable=0' "$(cat "$T/uci.state")" "case 7
 assert_eq '' "$(cat "$T/etc/dropbear/authorized_keys")" "case 7: no keys on NAND"
 rm -rf "$T"
 
-# --- Case 8: provisioned WiFi from the secrets; the key never reaches the log ---
+# --- Case 8: provisioned WiFi on the LAN AP only; the key never reaches the log ---
 CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$KEYS_JSON"; wifi_sections "$T"
-OUT=$(run_boot "$T" "$MOUNTS_NAND" 2>&1) || true
+RC=0; OUT=$(run_boot "$T" "$MOUNTS_NAND" 2>&1) || RC=$?
 STATE="$(cat "$T/uci.state")"
-for r in 0 1; do
-    assert_contains "wireless.default_radio$r.ssid=SolarMatrix-1" "$STATE" "case 8: radio$r SSID"
-    assert_contains "wireless.default_radio$r.key=s3cret-wifi" "$STATE" "case 8: radio$r key"
-    assert_contains "wireless.default_radio$r.encryption=psk2" "$STATE" "case 8: radio$r WPA2"
-    assert_contains "wireless.default_radio$r.disabled=0" "$STATE" "case 8: radio$r AP up"
-done
+assert_eq 0 "$RC" "case 8: exits 0"
+assert_contains "wireless.default_radio1.ssid=SolarMatrix-1" "$STATE" "case 8: LAN AP SSID"
+assert_contains "wireless.default_radio1.key=s3cret-wifi" "$STATE" "case 8: LAN AP key"
+assert_contains "wireless.default_radio1.encryption=psk2" "$STATE" "case 8: LAN AP WPA2"
+assert_contains "wireless.default_radio1.disabled=0" "$STATE" "case 8: LAN AP up"
+assert_devices_ap_untouched "$T" "case 8: devices AP untouched"
 assert_not_contains 's3cret-wifi' "$(cat "$T/logger.log") $OUT" "case 8: WiFi key never logged"
 rm -rf "$T"
 
-# --- Case 9: unprovisioned: WiFi APs down ---
+# --- Case 9: unprovisioned: LAN AP down, devices AP untouched ---
 CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
 run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || true
-assert_contains 'wireless.default_radio0.disabled=1' "$(cat "$T/uci.state")" "case 9: APs down"
-assert_contains 'wireless.default_radio1.disabled=1' "$(cat "$T/uci.state")" "case 9: both APs down"
+assert_contains 'wireless.default_radio1.disabled=1' "$(cat "$T/uci.state")" "case 9: LAN AP down"
+assert_devices_ap_untouched "$T" "case 9: devices AP untouched"
 rm -rf "$T"
 
 # --- Case 10: a setting that does not take is logged and does not skip the rest ---
@@ -212,8 +224,8 @@ STATE="$(cat "$T/uci.state")"
 assert_nonzero "$RC" "case 12: exits non-zero"
 assert_eq '' "$(cat "$T/etc/dropbear/authorized_keys")" "case 12: no key accepted"
 assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 12: logged at daemon.crit"
-assert_contains 'wireless.default_radio0.disabled=1' "$STATE" "case 12: APs down"
-assert_not_contains 'wireless.default_radio0.ssid' "$STATE" "case 12: no SSID applied"
+assert_contains 'wireless.default_radio1.disabled=1' "$STATE" "case 12: LAN AP down"
+assert_not_contains 'wireless.default_radio1.ssid' "$STATE" "case 12: no SSID applied"
 assert_not_contains 's3cret-wifi' "$(cat "$T/logger.log") $OUT" "case 12: WiFi key never logged"
 rm -rf "$T"
 
@@ -221,7 +233,7 @@ rm -rf "$T"
 CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$KEYS_JSON"; wifi_sections "$T"
 run_boot "$T" "$MOUNTS_NOR" >/dev/null 2>&1 || true
 ARGV="$(cat "$T/argv.log")"
-assert_contains 'wireless.default_radio0.key=s3cret-wifi' "$(cat "$T/uci.state")" "case 13: key applied"
+assert_contains 'wireless.default_radio1.key=s3cret-wifi' "$(cat "$T/uci.state")" "case 13: key applied"
 assert_not_contains 's3cret-wifi' "$ARGV" "case 13: WiFi key never in argv"
 assert_not_contains "$NVME_KEY" "$ARGV" "case 13: NVMe key never in argv"
 rm -rf "$T"
@@ -231,7 +243,7 @@ CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
 make_secrets "$T/secrets" '{"v":1,"ssh_keys":["ssh-ed25519 AAAA unit-a"],"wifi":{"ssid":"Jo'"'"'s Solar","key":"it'"'"'s-a-key"}}'
 RC=0; run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || RC=$?
 assert_eq 0 "$RC" "case 14: exits 0"
-assert_contains "wireless.default_radio0.ssid=Jo's Solar" "$(cat "$T/uci.state")" "case 14: SSID with quote"
+assert_contains "wireless.default_radio1.ssid=Jo's Solar" "$(cat "$T/uci.state")" "case 14: SSID with quote"
 assert_contains "wireless.default_radio1.key=it's-a-key" "$(cat "$T/uci.state")" "case 14: key with quote"
 rm -rf "$T"
 
@@ -290,9 +302,9 @@ for field in ssid key; do
     STATE="$(cat "$T/uci.state")"
     assert_nonzero "$RC" "case 19 ($field): exits non-zero"
     assert_not_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 19 ($field): no injected setting"
-    assert_not_contains 'wireless.default_radio0.ssid' "$STATE" "case 19 ($field): no SSID written"
-    assert_not_contains 'wireless.default_radio0.key' "$STATE" "case 19 ($field): no key written"
-    assert_contains 'wireless.default_radio0.disabled=1' "$STATE" "case 19 ($field): APs down"
+    assert_not_contains 'wireless.default_radio1.ssid' "$STATE" "case 19 ($field): no SSID written"
+    assert_not_contains 'wireless.default_radio1.key' "$STATE" "case 19 ($field): no key written"
+    assert_contains 'wireless.default_radio1.disabled=1' "$STATE" "case 19 ($field): LAN AP down"
     assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 19 ($field): logged"
     rm -rf "$T"
 done
@@ -305,10 +317,10 @@ check_wifi() {
     make_secrets "$t/secrets" '{"v":1,"ssh_keys":["ssh-ed25519 AAAA unit-a"],"wifi":{"ssid":"'"$1"'","key":"'"$2"'"}}'
     run_boot "$t" "$MOUNTS_NAND" >/dev/null 2>&1 || true
     if [ "$want" = up ]; then
-        assert_contains 'wireless.default_radio0.disabled=0' "$(cat "$t/uci.state")" "case 20: ssid '$1' key '$2' accepted"
+        assert_contains 'wireless.default_radio1.disabled=0' "$(cat "$t/uci.state")" "case 20: ssid '$1' key '$2' accepted"
     else
-        assert_contains 'wireless.default_radio0.disabled=1' "$(cat "$t/uci.state")" "case 20: ssid '$1' key '$2' refused"
-        assert_not_contains 'wireless.default_radio0.ssid' "$(cat "$t/uci.state")" "case 20: ssid '$1' key '$2' not written"
+        assert_contains 'wireless.default_radio1.disabled=1' "$(cat "$t/uci.state")" "case 20: ssid '$1' key '$2' refused"
+        assert_not_contains 'wireless.default_radio1.ssid' "$(cat "$t/uci.state")" "case 20: ssid '$1' key '$2' not written"
     fi
     rm -rf "$t"
 }
@@ -340,9 +352,101 @@ STATE="$(cat "$T/uci.state")"
 assert_nonzero "$RC" "case 22: exits non-zero"
 assert_eq 'ssh-ed25519 AAAA unit-a' "$(cat "$T/etc/dropbear/authorized_keys")" "case 22: unit key still installed"
 assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 22: logged at daemon.crit"
-assert_contains 'wireless.default_radio0.disabled=1' "$STATE" "case 22: APs down"
-assert_contains 'wireless.default_radio1.disabled=1' "$STATE" "case 22: both APs down"
-assert_not_contains 'wireless.default_radio0.ssid' "$STATE" "case 22: no SSID written"
+assert_contains 'wireless.default_radio1.disabled=1' "$STATE" "case 22: LAN AP down"
+assert_devices_ap_untouched "$T" "case 22: devices AP untouched"
+assert_not_contains 'wireless.default_radio1.ssid' "$STATE" "case 22: no SSID written"
+rm -rf "$T"
+
+# --- Case 23: NAND dev unit: key-only SSH with exactly the payload's keys ---
+DEV_JSON='{"v":1,"serial":"SM-1","dev":true,"ssh_keys":["ssh-ed25519 DDDD dev-a"],"wifi":{"ssid":"SolarMatrix-1","key":"s3cret-wifi"}}'
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$DEV_JSON"; wifi_sections "$T"
+RC=0; run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || RC=$?
+STATE="$(cat "$T/uci.state")"
+assert_eq 0 "$RC" "case 23: exits 0"
+assert_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 23: dropbear on for a dev unit"
+assert_contains 'dropbear.@dropbear[0].PasswordAuth=off' "$STATE" "case 23: password auth off"
+assert_contains 'dropbear.@dropbear[0].RootPasswordAuth=off' "$STATE" "case 23: root password auth off"
+assert_contains 'dropbear.@dropbear[0].DirectInterface=lan' "$STATE" "case 23: bound to lan"
+assert_eq 'ssh-ed25519 DDDD dev-a' "$(cat "$T/etc/dropbear/authorized_keys")" "case 23: exactly the payload's keys"
+assert_eq '' "$(cat "$T/logger.log")" "case 23: nothing logged at daemon.crit"
+rm -rf "$T"
+
+# --- Case 24: NAND, dev not exactly the JSON boolean true: SSH stays off ---
+for devval in false '"true"' 1 '"1"' null '[true]' '{"x":true}'; do
+    CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
+    make_secrets "$T/secrets" '{"v":1,"dev":'"$devval"',"ssh_keys":["ssh-ed25519 DDDD dev-a"],"wifi":{"ssid":"SolarMatrix-1","key":"s3cret-wifi"}}'
+    RC=0; run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || RC=$?
+    STATE="$(cat "$T/uci.state")"
+    assert_eq 0 "$RC" "case 24 (dev=$devval): exits 0"
+    assert_contains 'dropbear.@dropbear[0].enable=0' "$STATE" "case 24 (dev=$devval): dropbear disabled"
+    assert_not_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 24 (dev=$devval): never enabled"
+    assert_eq '' "$(cat "$T/etc/dropbear/authorized_keys")" "case 24 (dev=$devval): no keys"
+    rm -rf "$T"
+done
+
+# --- Case 25: NAND dev unit without keys: SSH stays off, logged ---
+for keys in '"ssh_keys":[],' ''; do
+    CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
+    make_secrets "$T/secrets" '{"v":1,"dev":true,'"$keys"'"wifi":{"ssid":"SolarMatrix-1","key":"s3cret-wifi"}}'
+    RC=0; run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || RC=$?
+    STATE="$(cat "$T/uci.state")"
+    assert_nonzero "$RC" "case 25 ($keys): exits non-zero"
+    assert_contains 'dropbear.@dropbear[0].enable=0' "$STATE" "case 25 ($keys): dropbear disabled"
+    assert_not_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 25 ($keys): never enabled"
+    assert_eq '' "$(cat "$T/etc/dropbear/authorized_keys")" "case 25 ($keys): no keys, no provisioning key"
+    assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 25 ($keys): logged at daemon.crit"
+    assert_contains 'no SSH keys' "$(cat "$T/logger.log")" "case 25 ($keys): log says why"
+    rm -rf "$T"
+done
+
+# --- Case 26: NAND, empty or corrupt secrets: never the provisioning key ---
+for kind in empty corrupt; do
+    CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
+    if [ "$kind" = corrupt ]; then
+        make_secrets "$T/secrets" "$DEV_JSON"
+        printf 'X' | dd of="$T/secrets" bs=1 seek=100 conv=notrunc 2>/dev/null
+    fi
+    run_boot "$T" "$MOUNTS_NAND" >/dev/null 2>&1 || true
+    STATE="$(cat "$T/uci.state")"
+    assert_contains 'dropbear.@dropbear[0].enable=0' "$STATE" "case 26 ($kind): dropbear disabled"
+    assert_not_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 26 ($kind): never enabled"
+    assert_eq '' "$(cat "$T/etc/dropbear/authorized_keys")" "case 26 ($kind): no keys"
+    assert_not_contains 'PPPP' "$(cat "$T/etc/dropbear/authorized_keys")" "case 26 ($kind): provisioning key never installed"
+    rm -rf "$T"
+done
+
+# --- Case 27: NAND dev unit is not enabled unless the key-only settings took ---
+for k in PasswordAuth RootPasswordAuth DirectInterface; do
+    CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$DEV_JSON"; wifi_sections "$T"
+    RC=0; run_boot "$T" "$MOUNTS_NAND" env UCI_FAIL_KEY="dropbear.@dropbear[0].$k" >/dev/null 2>&1 || RC=$?
+    STATE="$(cat "$T/uci.state")"
+    assert_nonzero "$RC" "case 27 ($k): exits non-zero"
+    assert_not_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 27 ($k): dropbear not enabled"
+    assert_contains 'dropbear.@dropbear[0].enable=0' "$STATE" "case 27 ($k): dropbear left disabled"
+    assert_contains "$k" "$(cat "$T/logger.log")" "case 27 ($k): log names the setting"
+    rm -rf "$T"
+done
+
+# --- Case 28: no LAN AP section: logged, no wireless section changed ---
+for wifi in valid missing; do
+    CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"
+    printf '%s\n' "$DEVICES_AP" >> "$T/uci.state"
+    if [ "$wifi" = valid ]; then make_secrets "$T/secrets" "$KEYS_JSON"; fi
+    BEFORE="$(grep '^wireless\.' "$T/uci.state")"
+    RC=0; OUT=$(run_boot "$T" "$MOUNTS_NAND" 2>&1) || RC=$?
+    assert_nonzero "$RC" "case 28 ($wifi): exits non-zero"
+    assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 28 ($wifi): logged at daemon.crit"
+    assert_contains 'default_radio1' "$(cat "$T/logger.log")" "case 28 ($wifi): log names the section"
+    assert_eq "$BEFORE" "$(grep '^wireless\.' "$T/uci.state")" "case 28 ($wifi): no wireless section changed"
+    assert_not_contains 's3cret-wifi' "$(cat "$T/logger.log") $OUT $(cat "$T/argv.log")" "case 28 ($wifi): WiFi key never logged"
+    rm -rf "$T"
+done
+
+# --- Case 29: a dev unit's WiFi key stays out of argv and logs too ---
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$DEV_JSON"; wifi_sections "$T"
+OUT=$(run_boot "$T" "$MOUNTS_NAND" 2>&1) || true
+assert_contains 'wireless.default_radio1.key=s3cret-wifi' "$(cat "$T/uci.state")" "case 29: key applied"
+assert_not_contains 's3cret-wifi' "$(cat "$T/argv.log") $(cat "$T/logger.log") $OUT" "case 29: WiFi key never in argv or logs"
 rm -rf "$T"
 
 finish
