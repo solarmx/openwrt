@@ -27,7 +27,7 @@ overlayfs:/overlay / overlay rw,noatime,lowerdir=/,upperdir=/overlay/upper 0 0'
 make_sandbox() {
     local t="$1"
     mkdir -p "$t/bin" "$t/etc/dropbear"
-    : > "$t/uci.state"; : > "$t/service.log"; : > "$t/logger.log"; : > "$t/argv.log"
+    : > "$t/uci.state"; : > "$t/uci-writes.log"; : > "$t/service.log"; : > "$t/logger.log"; : > "$t/argv.log"
     printf 'root:$1$old$hash:19000:0:99999:7:::\ndaemon:*:0:0:99999:7:::\n' > "$t/shadow"
     printf 'ssh-ed25519 PPPP provisioning\n' > "$t/provisioning.pub"
     printf 'ssh-ed25519 STALE left-over\n' > "$t/etc/dropbear/authorized_keys"
@@ -40,7 +40,10 @@ make_sandbox() {
 printf 'uci %s\n' "$*" >> "$ARGV_LOG"
 while [ "$1" = "-q" ]; do shift; done
 cmd="$1"; shift
+# Every attempted write goes to UCI_WRITES in order, so a test can prove what
+# was written when. Kept apart from ARGV_LOG, which must never hold a secret.
 uci_set() {
+    printf '%s=%s\n' "$1" "$2" >> "$UCI_WRITES"
     [ "$1" = "${UCI_FAIL_KEY:-}" ] && return 0
     awk -F= -v k="$1" '$1!=k' "$UCI_STATE" > "$UCI_STATE.new"; mv "$UCI_STATE.new" "$UCI_STATE"
     printf '%s=%s\n' "$1" "$2" >> "$UCI_STATE"
@@ -93,7 +96,7 @@ run_boot() {
     printf '%s\n' "$mounts" > "$t/mounts"
     ( umask 022
     env PATH="$t/bin:$PATH" UCI_STATE="$t/uci.state" SERVICE_LOG="$t/service.log" \
-        LOGGER_LOG="$t/logger.log" ARGV_LOG="$t/argv.log" SOLARMATRIX_LIB="$LIBDIR" \
+        LOGGER_LOG="$t/logger.log" ARGV_LOG="$t/argv.log" UCI_WRITES="$t/uci-writes.log" SOLARMATRIX_LIB="$LIBDIR" \
         SHADOW_MODE_LOG="$t/shadow-mode.log" \
         SOLARMATRIX_SECRETS_DEV="$t/secrets" SOLARMATRIX_MOUNTS="$t/mounts" \
         SOLARMATRIX_SHADOW="$t/shadow" SOLARMATRIX_AUTH_KEYS="$t/etc/dropbear/authorized_keys" \
@@ -107,6 +110,24 @@ wireless.default_radio0.ssid=SM-devices
 wireless.default_radio0.key=devices-key
 wireless.default_radio0.hidden=1
 wireless.default_radio0.disabled=0'
+# assert_enabled_after_key_only DIR MSG: enable=1 is written, and only after
+# every key-only setting.
+assert_enabled_after_key_only() {
+    local w="$1/uci-writes.log" k last=0 n first
+    for k in 'PasswordAuth=off' 'RootPasswordAuth=off' 'DirectInterface=lan'; do
+        n="$(grep -n -F -x "dropbear.@dropbear[0].$k" "$w" | tail -1 | cut -d: -f1)"
+        [ -n "$n" ] && [ "$n" -gt "$last" ] && last="$n"
+    done
+    first="$(grep -n -F -x 'dropbear.@dropbear[0].enable=1' "$w" | head -1 | cut -d: -f1)"
+    if [ -z "$first" ] || [ "$last" = 0 ] || [ "$first" -le "$last" ]; then
+        echo "FAIL: $2"; echo "  writes: $(tr '\n' ' ' < "$w")"; FAIL=$((FAIL + 1))
+    fi
+}
+# assert_never_enabled DIR MSG: enable=1 was never even attempted.
+assert_never_enabled() {
+    assert_not_contains 'dropbear.@dropbear[0].enable=1' "$(cat "$1/uci-writes.log")" "$2"
+}
+
 wifi_sections() { printf '%s\nwireless.default_radio1=wifi-iface\n' "$DEVICES_AP" >> "$1/uci.state"; }
 # assert_devices_ap_untouched DIR MSG
 assert_devices_ap_untouched() {
@@ -132,6 +153,7 @@ assert_contains 'dropbear.@dropbear[0].PasswordAuth=off' "$STATE" "case 2: passw
 assert_contains 'dropbear.@dropbear[0].RootPasswordAuth=off' "$STATE" "case 2: root password auth off"
 assert_contains 'dropbear.@dropbear[0].DirectInterface=lan' "$STATE" "case 2: bound to lan"
 assert_eq 'ssh-ed25519 PPPP provisioning' "$(cat "$T/etc/dropbear/authorized_keys")" "case 2: provisioning key only"
+assert_enabled_after_key_only "$T" "case 2: enabled only after the key-only settings"
 rm -rf "$T"
 
 # --- Case 3: NOR, provisioned: the unit's own keys, not the provisioning key ---
@@ -277,6 +299,7 @@ assert_nonzero "$RC" "case 17: exits non-zero"
 assert_not_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 17: dropbear not enabled"
 assert_contains 'dropbear.@dropbear[0].enable=0' "$STATE" "case 17: dropbear left disabled"
 assert_contains 'PasswordAuth' "$(cat "$T/logger.log")" "case 17: log names the setting"
+assert_never_enabled "$T" "case 17: enable=1 never written"
 rm -rf "$T"
 
 # --- Case 18: the shadow temp file is never world- or group-readable ---
@@ -369,6 +392,7 @@ assert_contains 'dropbear.@dropbear[0].RootPasswordAuth=off' "$STATE" "case 23: 
 assert_contains 'dropbear.@dropbear[0].DirectInterface=lan' "$STATE" "case 23: bound to lan"
 assert_eq 'ssh-ed25519 DDDD dev-a' "$(cat "$T/etc/dropbear/authorized_keys")" "case 23: exactly the payload's keys"
 assert_eq '' "$(cat "$T/logger.log")" "case 23: nothing logged at daemon.crit"
+assert_enabled_after_key_only "$T" "case 23: enabled only after the key-only settings"
 rm -rf "$T"
 
 # --- Case 24: NAND, dev not exactly the JSON boolean true: SSH stays off ---
@@ -424,6 +448,7 @@ for k in PasswordAuth RootPasswordAuth DirectInterface; do
     assert_not_contains 'dropbear.@dropbear[0].enable=1' "$STATE" "case 27 ($k): dropbear not enabled"
     assert_contains 'dropbear.@dropbear[0].enable=0' "$STATE" "case 27 ($k): dropbear left disabled"
     assert_contains "$k" "$(cat "$T/logger.log")" "case 27 ($k): log names the setting"
+    assert_never_enabled "$T" "case 27 ($k): enable=1 never written"
     rm -rf "$T"
 done
 
@@ -448,5 +473,25 @@ OUT=$(run_boot "$T" "$MOUNTS_NAND" 2>&1) || true
 assert_contains 'wireless.default_radio1.key=s3cret-wifi' "$(cat "$T/uci.state")" "case 29: key applied"
 assert_not_contains 's3cret-wifi' "$(cat "$T/argv.log") $(cat "$T/logger.log") $OUT" "case 29: WiFi key never in argv or logs"
 rm -rf "$T"
+
+# --- Case 30: authorized_keys cannot be written: dropbear stays disabled ---
+# The key path lies under a regular file, so mkdir and the write both fail
+# whoever runs the test.
+for mode in nor-empty nor-valid nand-dev; do
+    CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; wifi_sections "$T"
+    case "$mode" in
+    nor-empty) MOUNTS="$MOUNTS_NOR" ;;
+    nor-valid) MOUNTS="$MOUNTS_NOR"; make_secrets "$T/secrets" "$KEYS_JSON" ;;
+    nand-dev)  MOUNTS="$MOUNTS_NAND"; make_secrets "$T/secrets" "$DEV_JSON" ;;
+    esac
+    RC=0; run_boot "$T" "$MOUNTS" env SOLARMATRIX_AUTH_KEYS="$T/shadow/authorized_keys" >/dev/null 2>&1 || RC=$?
+    STATE="$(cat "$T/uci.state")"
+    assert_nonzero "$RC" "case 30 ($mode): exits non-zero"
+    assert_contains 'dropbear.@dropbear[0].enable=0' "$STATE" "case 30 ($mode): dropbear disabled"
+    assert_never_enabled "$T" "case 30 ($mode): enable=1 never written"
+    assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 30 ($mode): logged at daemon.crit"
+    assert_contains 'authorized_keys' "$(cat "$T/logger.log")" "case 30 ($mode): log names the file"
+    rm -rf "$T"
+done
 
 finish

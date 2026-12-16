@@ -229,9 +229,11 @@ The posture, applied before dropbear (`START=19`) binds a socket:
 or a missing `dev` leave NAND without SSH. On NAND the provisioning key is never
 installed, whatever the state.
 
-On NOR and on a NAND dev unit, dropbear is enabled only after the key-only
-settings have verifiably taken; otherwise it stays disabled. An unprovisioned unit whose image lacks
-`provisioning.pub` gets an empty `authorized_keys`, logged at `daemon.crit`.
+On NOR and on a NAND dev unit, `authorized_keys` is written first, and dropbear
+is enabled only after that write succeeded and the key-only settings have
+verifiably taken; otherwise it stays disabled, logged at `daemon.crit`. An
+unprovisioned unit whose image lacks `provisioning.pub` gets an empty
+`authorized_keys`, logged at `daemon.crit`.
 
 The script tells NOR from NAND by the last `/` entry in `/proc/mounts`: `rootfs`
 or `tmpfs` means an initramfs, anything else counts as NAND, so a wrong guess

@@ -126,6 +126,13 @@ disable_ssh() {
 	install_auth_keys < /dev/null
 }
 
+# A dropbear started on a stale or half-written key file could accept keys
+# this unit must not, so a failed write keeps it disabled.
+keys_not_written() {
+	crit "$AUTH_KEYS was not written; leaving dropbear disabled"
+	uci_set_verified 'dropbear.@dropbear[0].enable' '0'
+}
+
 # Tells "booted from an initramfs" from "booted the NAND rootfs": in an
 # initramfs the last "/" in the mount table is rootfs or tmpfs; on NAND it is
 # the overlay. The initramfs is normally the NOR recovery system, but it is
@@ -140,12 +147,39 @@ boot_medium() {
 	fi
 }
 
-# Replaces AUTH_KEYS atomically with the given content (from stdin).
+# Replaces AUTH_KEYS atomically with the given content (from stdin); fails if
+# it could not. Callers in a pipeline run it in a subshell, where crit cannot
+# set $failed, so they must act on its status themselves.
 install_auth_keys() {
-	if ! { mkdir -p "$(dirname "$AUTH_KEYS")" && cat > "$AUTH_KEYS.new" &&
-		chmod 600 "$AUTH_KEYS.new" && mv "$AUTH_KEYS.new" "$AUTH_KEYS"; }; then
-		crit "could not write $AUTH_KEYS"
+	if mkdir -p "$(dirname "$AUTH_KEYS")" && cat > "$AUTH_KEYS.new" &&
+		chmod 600 "$AUTH_KEYS.new" && mv "$AUTH_KEYS.new" "$AUTH_KEYS"; then
+		return 0
 	fi
+	rm -f "$AUTH_KEYS.new" 2>/dev/null
+	crit "could not write $AUTH_KEYS"
+	return 1
+}
+
+# Installs the keys NOR accepts for $state; fails if the file was not written.
+install_nor_keys() {
+	case "$state" in
+	empty)
+		if [ -s "$PROV_KEY" ]; then
+			install_auth_keys < "$PROV_KEY"
+			return
+		fi
+		crit "unprovisioned but $PROV_KEY is missing; no SSH key accepted"
+		;;
+	valid)
+		keys="$(json_get '@.ssh_keys[*]')" || keys=''
+		if [ -n "$keys" ]; then
+			printf '%s\n' "$keys" | install_auth_keys
+			return
+		fi
+		crit "factory-secrets carries no SSH keys or does not parse; no SSH key accepted"
+		;;
+	esac
+	install_auth_keys < /dev/null
 }
 
 # --- Concern 1: root has no usable password ---------------------------------
@@ -176,38 +210,22 @@ json=''
 [ "$state" = corrupt ] && crit "factory-secrets is unreadable or corrupt; failing closed"
 
 # --- Concern 5: SSH on NOR and on NAND dev units, key-only -------------------
+# Keys first: dropbear is enabled only once its key file is in place.
 if [ "$(boot_medium)" = nor ]; then
-	enable_key_only_ssh
-	case "$state" in
-	empty)
-		if [ -s "$PROV_KEY" ]; then
-			install_auth_keys < "$PROV_KEY"
-		else
-			crit "unprovisioned but $PROV_KEY is missing; no SSH key accepted"
-			install_auth_keys < /dev/null
-		fi
-		;;
-	valid)
-		keys="$(json_get '@.ssh_keys[*]')" || keys=''
-		if [ -n "$keys" ]; then
-			printf '%s\n' "$keys" | install_auth_keys
-		else
-			crit "factory-secrets carries no SSH keys or does not parse; no SSH key accepted"
-			install_auth_keys < /dev/null
-		fi
-		;;
-	*)
-		install_auth_keys < /dev/null
-		;;
-	esac
+	if install_nor_keys; then
+		enable_key_only_ssh
+	else
+		keys_not_written
+	fi
 elif is_dev_unit; then
 	keys="$(json_get '@.ssh_keys[*]')" || keys=''
-	if [ -n "$keys" ]; then
-		enable_key_only_ssh
-		printf '%s\n' "$keys" | install_auth_keys
-	else
+	if [ -z "$keys" ]; then
 		crit "dev unit's factory-secrets carries no SSH keys; SSH stays off on NAND"
 		disable_ssh
+	elif printf '%s\n' "$keys" | install_auth_keys; then
+		enable_key_only_ssh
+	else
+		keys_not_written
 	fi
 else
 	disable_ssh
