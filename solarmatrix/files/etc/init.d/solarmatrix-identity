@@ -9,34 +9,87 @@
 #
 #   {"serial":"…","lan_wifi":{"ssid":"…","key":"…"},"dev":true|false}
 #
-# Only a valid image yields a file; for any other state an old file is
-# removed, so the controller never runs on a stale identity. The WiFi key is
-# secret: it reaches jsonfilter and sed on stdin only, through the printf
-# builtin, never argv or the log, and lands in a file created under umask 077
-# and renamed into place.
+# Only a valid image yields a file; for any other state, or a payload whose
+# fields are missing, of another JSON type or out of range, an old file is
+# removed and none is written, so the controller never runs on a stale or
+# wrong identity. The WiFi key is secret: it reaches jsonfilter and sed on
+# stdin only, through the printf builtin, never argv or the log, and lands in
+# a file created exclusively under umask 077 in a root-owned directory, then
+# renamed into place.
 
 START=80
 USE_PROCD=1
 
 IDENTITY="${SOLARMATRIX_IDENTITY:-/var/run/solarmatrix/identity.json}"
+IDENTITY_UID="${SOLARMATRIX_IDENTITY_UID:-0}"
+NL='
+'
 
 identity_crit() {
 	logger -t solarmatrix-identity -p daemon.crit "$1"
 	echo "solarmatrix-identity: $1" >&2
 }
 
-# identity_get JSON EXPR: prints the string JSON holds at EXPR, fed on stdin.
-identity_get() {
-	printf '%s' "$1" | jsonfilter -e "$2" 2>/dev/null
+# identity_read JSON EXPR: sets REPLY to the JSON string at EXPR. A value of
+# any other type fails. Command substitution strips every trailing newline,
+# so a sentinel keeps the value's own and only jsonfilter's one is removed:
+# a value ending in a newline must reach the byte checks, not be shortened.
+identity_read() {
+	[ "$(printf '%s' "$1" | jsonfilter -t "$2" 2>/dev/null)" = string ] || return 1
+	REPLY="$(printf '%s' "$1" | jsonfilter -e "$2" 2>/dev/null; rc=$?; printf .; exit $rc)" || return 1
+	REPLY="${REPLY%.}"
+	REPLY="${REPLY%"$NL"}"
 }
 
-# identity_str VALUE: VALUE as the body of a JSON string. Control bytes would
-# need escapes this does not write, so a value holding one, or an empty
-# value, fails instead.
-identity_str() {
-	[ -n "$1" ] || return 1
-	[ "$(printf '%s' "$1" | LC_ALL=C tr -d '\040-\377' | LC_ALL=C wc -c | tr -d ' ')" = 0 ] || return 1
+# byte_count VALUE: bytes, not characters, whatever the locale.
+byte_count() {
+	printf '%s' "$1" | LC_ALL=C wc -c | tr -d ' '
+}
+
+# only_bytes SET VALUE: succeeds if VALUE holds no byte outside the tr SET.
+only_bytes() {
+	[ "$(printf '%s' "$2" | LC_ALL=C tr -d "$1" | LC_ALL=C wc -c | tr -d ' ')" = 0 ]
+}
+
+# The serial is a UUID; printable ASCII is all it may hold.
+valid_serial() {
+	[ -n "$1" ] && only_bytes '\040-\176' "$1"
+}
+
+# SSID and key follow 99-solarmatrix-hardening's valid_ssid and valid_psk, so
+# the controller is never handed a LAN default the hardening would refuse.
+# Neither admits a control byte, which JSON would need escaped.
+valid_ssid() {
+	local n
+	n="$(byte_count "$1")"
+	[ "$n" -ge 1 ] && [ "$n" -le 32 ] && only_bytes '\040-\176\200-\377' "$1"
+}
+
+valid_psk() {
+	local n
+	n="$(byte_count "$1")"
+	if [ "$n" -eq 64 ]; then
+		only_bytes '0123456789abcdefABCDEF' "$1"
+	else
+		[ "$n" -ge 8 ] && [ "$n" -le 63 ] && only_bytes '\040-\176' "$1"
+	fi
+}
+
+# json_escape VALUE: VALUE as the body of a JSON string. Only for values the
+# checks above passed, which hold no control byte.
+json_escape() {
 	printf '%s' "$1" | sed 's/[\\"]/\\&/g'
+}
+
+# The directory must be a real one owned by root, so no one else can plant
+# a symlink or swap the file between the write and the rename.
+identity_dir() {
+	local dir owner
+	dir="$(dirname "$IDENTITY")"
+	mkdir -m 0700 -p "$dir" 2>/dev/null
+	[ -d "$dir" ] && [ ! -L "$dir" ] || return 1
+	owner="$(ls -ldn "$dir" | awk '{ print $3 }')"
+	[ "$owner" = "$IDENTITY_UID" ]
 }
 
 start_service() {
@@ -55,19 +108,25 @@ start_service() {
 	fi
 
 	json="$(sm_secrets_json "$dev")"
-	if ! serial="$(identity_str "$(identity_get "$json" '@.serial')")" ||
-		! ssid="$(identity_str "$(identity_get "$json" '@.wifi.ssid')")" ||
-		! key="$(identity_str "$(identity_get "$json" '@.wifi.key')")"; then
-		identity_crit "factory-secrets lacks a usable serial, wifi.ssid or wifi.key; no identity for the controller"
+	if ! { identity_read "$json" '@.serial' && valid_serial "$REPLY" && serial="$(json_escape "$REPLY")" &&
+		identity_read "$json" '@.wifi.ssid' && valid_ssid "$REPLY" && ssid="$(json_escape "$REPLY")" &&
+		identity_read "$json" '@.wifi.key' && valid_psk "$REPLY" && key="$(json_escape "$REPLY")"; }; then
+		identity_crit "factory-secrets lacks a valid serial, wifi.ssid or wifi.key; no identity for the controller"
 		return 1
 	fi
 	# Only a JSON boolean true marks a dev unit, as for the hardening's SSH.
 	flag=false
 	[ "$(printf '%s' "$json" | jsonfilter -t '@.dev' 2>/dev/null)" = boolean ] &&
-		[ "$(identity_get "$json" '@.dev')" = true ] && flag=true
+		[ "$(printf '%s' "$json" | jsonfilter -e '@.dev' 2>/dev/null)" = true ] && flag=true
 
-	if ! { mkdir -p "$(dirname "$IDENTITY")" &&
-		(umask 077 && printf '{"serial":"%s","lan_wifi":{"ssid":"%s","key":"%s"},"dev":%s}\n' \
+	if ! identity_dir; then
+		identity_crit "$(dirname "$IDENTITY") is not a directory owned by root; no identity for the controller"
+		return 1
+	fi
+	# set -C creates the temp file exclusively: a file that appeared since the
+	# rm above fails the write rather than lending it its owner and mode.
+	if ! { (umask 077 && set -C &&
+		printf '{"serial":"%s","lan_wifi":{"ssid":"%s","key":"%s"},"dev":%s}\n' \
 			"$serial" "$ssid" "$key" "$flag" > "$IDENTITY.new") &&
 		mv "$IDENTITY.new" "$IDENTITY"; }; then
 		rm -f "$IDENTITY.new"

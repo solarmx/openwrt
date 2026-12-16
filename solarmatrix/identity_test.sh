@@ -22,7 +22,7 @@ make_sandbox() {
     # Every external command logs its argv first, so a test can prove no
     # secret was ever visible in ps. mv also records the mode of the file it
     # renames, at the moment of the rename.
-    for cmd in sed tr wc head tail cut sha256sum cat rm mkdir chmod chown printf echo ls; do
+    for cmd in sed tr wc head tail cut sha256sum cat rm mkdir chmod chown printf echo ls awk dirname; do
         real="$(command -v "$cmd")" || continue
         printf '#!/bin/sh\nprintf "%%s %%s\\n" "%s" "$*" >> "$ARGV_LOG"\nexec "%s" "$@"\n' "$cmd" "$real" > "$t/bin/$cmd"
     done
@@ -76,15 +76,17 @@ RC
     chmod 755 "$t"/bin/*
 }
 
-# run_start DIR: runs the script's `start`; output goes to DIR/out.
+# run_start DIR [COMMAND-PREFIX...]: runs the script's `start`; output goes to
+# DIR/out. The directory owner it demands is the test's own uid, not root.
 run_start() {
-    local t="$1"
+    local t="$1"; shift
     ( umask 022
     env PATH="$t/bin:$PATH" LOGGER_LOG="$t/logger.log" ARGV_LOG="$t/argv.log" \
         MV_MODE_LOG="$t/mv-mode.log" SOLARMATRIX_LIB="$LIBDIR" \
         SOLARMATRIX_SECRETS_DEV="$t/secrets" \
         SOLARMATRIX_IDENTITY="$t/run/solarmatrix/identity.json" \
-        sh "$t/rc.common" "$SCRIPT" start ) > "$t/out" 2>&1
+        SOLARMATRIX_IDENTITY_UID="$(id -u)" \
+        "$@" sh "$t/rc.common" "$SCRIPT" start ) > "$t/out" 2>&1
 }
 
 identity() { cat "$1/run/solarmatrix/identity.json" 2>/dev/null; }
@@ -203,6 +205,80 @@ RC=0; run_start "$T" || RC=$?
 assert_nonzero "$RC" "case 10: exits non-zero"
 assert_eq '' "$(ls -A "$T/run/solarmatrix" 2>/dev/null)" "case 10: no identity file"
 assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 10: logged at daemon.crit"
+rm -rf "$T"
+
+# refused_payload NAME JSON: a valid image with this payload leaves no file
+# (an old one removed), exits non-zero and logs daemon.crit.
+refused_payload() {
+    local name="$1" t
+    t=$(mktemp -d); make_sandbox "$t"; old_identity "$t"; make_secrets "$t/secrets" "$2"
+    RC=0; run_start "$t" || RC=$?
+    assert_nonzero "$RC" "$name: exits non-zero"
+    assert_eq '' "$(ls -A "$t/run/solarmatrix" 2>/dev/null)" "$name: no identity file"
+    assert_contains 'daemon.crit' "$(cat "$t/logger.log")" "$name: logged at daemon.crit"
+    rm -rf "$t"
+}
+
+# --- Case 11: a trailing newline is refused, never stripped ---
+CASES=$((CASES + 1))
+refused_payload 'case 11: key ending in \n' '{"v":1,"serial":"S","wifi":{"ssid":"N","key":"k3y-k3y-k3y\n"}}'
+refused_payload 'case 11: ssid ending in \n' '{"v":1,"serial":"S","wifi":{"ssid":"N\n","key":"k3y-k3y-k3y"}}'
+refused_payload 'case 11: serial ending in \n' '{"v":1,"serial":"S\n","wifi":{"ssid":"N","key":"k3y-k3y-k3y"}}'
+
+# --- Case 12: only JSON strings are accepted ---
+CASES=$((CASES + 1))
+refused_payload 'case 12: serial as a number' '{"v":1,"serial":12345,"wifi":{"ssid":"N","key":"k3y-k3y-k3y"}}'
+refused_payload 'case 12: key as an array' '{"v":1,"serial":"S","wifi":{"ssid":"N","key":["k3y-k3y-k3y"]}}'
+refused_payload 'case 12: key as an object' '{"v":1,"serial":"S","wifi":{"ssid":"N","key":{"k":"k3y-k3y-k3y"}}}'
+refused_payload 'case 12: ssid as a boolean' '{"v":1,"serial":"S","wifi":{"ssid":true,"key":"k3y-k3y-k3y"}}'
+
+# --- Case 13: empty strings are refused ---
+CASES=$((CASES + 1))
+refused_payload 'case 13: empty serial' '{"v":1,"serial":"","wifi":{"ssid":"N","key":"k3y-k3y-k3y"}}'
+refused_payload 'case 13: empty ssid' '{"v":1,"serial":"S","wifi":{"ssid":"","key":"k3y-k3y-k3y"}}'
+refused_payload 'case 13: empty key' '{"v":1,"serial":"S","wifi":{"ssid":"N","key":""}}'
+
+# --- Case 14: SSID and key lengths follow the hardening's rules ---
+CASES=$((CASES + 1))
+SSID33="$(printf 'a%.0s' $(seq 33))"
+refused_payload 'case 14: ssid of 33 bytes' '{"v":1,"serial":"S","wifi":{"ssid":"'"$SSID33"'","key":"k3y-k3y-k3y"}}'
+refused_payload 'case 14: key of 7 chars' '{"v":1,"serial":"S","wifi":{"ssid":"N","key":"k3y-k3y"}}'
+refused_payload 'case 14: 64-char key that is not hex' '{"v":1,"serial":"S","wifi":{"ssid":"N","key":"'"$(printf 'z%.0s' $(seq 64))"'"}}'
+T=$(mktemp -d); make_sandbox "$T"
+HEX64="$(printf 'aB%.0s' $(seq 32))"
+SSID32="$(printf 'b%.0s' $(seq 32))"
+make_secrets "$T/secrets" '{"v":1,"serial":"S","wifi":{"ssid":"'"$SSID32"'","key":"'"$HEX64"'"}}'
+RC=0; run_start "$T" || RC=$?
+assert_eq 0 "$RC" "case 14: 32-byte ssid and 64-hex key accepted"
+assert_contains '"key":"'"$HEX64"'"' "$(identity "$T")" "case 14: 64-hex key written"
+rm -rf "$T"
+
+# --- Case 15: a UTF-8 SSID passes byte for byte ---
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"
+make_secrets "$T/secrets" '{"v":1,"serial":"S","wifi":{"ssid":"Sonnenhaus Müller","key":"k3y-k3y-k3y"}}'
+RC=0; run_start "$T" || RC=$?
+assert_eq 0 "$RC" "case 15: exits 0"
+assert_contains '"ssid":"Sonnenhaus Müller"' "$(identity "$T")" "case 15: SSID bytes unchanged"
+assert_contains '"lan_wifi"' "$(identity "$T" | canon)" "case 15: output is valid JSON"
+rm -rf "$T"
+
+# --- Case 16: the directory must be a real one owned by root ---
+CASES=$((CASES + 1)); T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$PAYLOAD"
+mkdir -p "$T/elsewhere"; ln -s "$T/elsewhere" "$T/run/solarmatrix"
+RC=0; run_start "$T" || RC=$?
+assert_nonzero "$RC" "case 16: symlinked directory exits non-zero"
+assert_eq '' "$(ls -A "$T/elsewhere")" "case 16: nothing written through the symlink"
+assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 16: symlink logged at daemon.crit"
+rm -rf "$T"
+T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$PAYLOAD"
+RC=0; run_start "$T" env SOLARMATRIX_IDENTITY_UID=$(( $(id -u) + 1 )) || RC=$?
+assert_nonzero "$RC" "case 16: foreign owner exits non-zero"
+assert_eq '' "$(ls -A "$T/run/solarmatrix" 2>/dev/null)" "case 16: nothing written under a foreign owner"
+assert_contains 'daemon.crit' "$(cat "$T/logger.log")" "case 16: foreign owner logged at daemon.crit"
+rm -rf "$T"
+T=$(mktemp -d); make_sandbox "$T"; make_secrets "$T/secrets" "$PAYLOAD"
+run_start "$T" || true
+assert_eq 'drwx------' "$(ls -ld "$T/run/solarmatrix" | cut -c1-10)" "case 16: directory created 0700"
 rm -rf "$T"
 
 finish
