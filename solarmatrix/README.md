@@ -282,6 +282,66 @@ SMFS1 <len> <sha256-hex>\n     ASCII header, at most 128 bytes
 For tests, `SOLARMATRIX_SECRETS_DEV` overrides the device `sm_secrets_dev`
 returns and `SOLARMATRIX_MTD` replaces `/proc/mtd`.
 
+The library's callers are `99-solarmatrix-hardening` (see
+[Device hardening](#device-hardening)), `solarmatrix-identity` (see
+[Controller identity](#controller-identity)) and `storage.sh` (see
+[NVMe storage](#nvme-storage)).
+
+## Controller identity
+
+`/etc/init.d/solarmatrix-identity` (`START=80`, before the controller's
+`/etc/init.d/solarmatrix` at `START=90`) runs on every boot and writes the
+unit's identity for the controller from the `factory-secrets` payload (see
+[Factory secrets](#factory-secrets)):
+
+```
+/var/run/solarmatrix/identity.json
+{"serial":"…","lan_wifi":{"ssid":"…","key":"…"},"dev":true|false}
+```
+
+`serial` comes from the payload's `serial`, `lan_wifi` from its `wifi.ssid`
+and `wifi.key`, the LAN WiFi factory default. `dev` is `true` only if the
+payload's `dev` is the JSON boolean `true`; anything else, or no `dev`,
+gives `false`. `/var/run` is RAM, so the file is rebuilt on each boot; the
+hardening script cannot do this, as it runs on NAND only after a
+configuration wipe.
+
+Any old file is removed first. A new one is written only when the state is
+`valid` and every value passes:
+
+- each value is a JSON string, not another type, and does not end in a
+  newline;
+- `serial` is non-empty printable ASCII;
+- `ssid` is 1–32 bytes with no control bytes;
+- `key` is 8–63 printable ASCII characters or exactly 64 hex digits.
+
+The SSID and key rules are the hardening script's, so the controller is never
+handed a LAN default the hardening would refuse.
+
+| `factory-secrets` | Result |
+|---|---|
+| `valid`, all values pass | `identity.json` written |
+| `valid`, a value missing or refused | No file, logged at `daemon.crit` |
+| `empty` | No file, not logged: an unprovisioned unit |
+| `corrupt` | No file, logged at `daemon.crit` |
+
+The file is mode `0600` in `/var/run/solarmatrix/`, which must be a real
+directory (not a symlink) owned by root and is created `0700`. It is written
+to a temp file created exclusively, then renamed into place, so the
+controller never reads a partial file. If the directory is not root's or the
+write fails, there is no file and the failure is logged at `daemon.crit`. The
+WiFi key never reaches argv or the log. Messages are logged under the tag
+`solarmatrix-identity`:
+
+```sh
+logread -e solarmatrix-identity
+```
+
+The controller reads its serial and LAN WiFi default from this file. On an
+image that ships `solarmatrix-identity`, a missing file means the unit has no
+valid identity, and the controller does not fall back to the legacy
+`config.json`.
+
 ## NVMe storage
 
 The NVMe partition `/dev/nvme0n1p1` is mounted at `/solarmatrix` by
@@ -351,6 +411,7 @@ The scripts in this directory are covered by shell test suites, run directly:
 ./solarmatrix/hardening_test.sh
 bash solarmatrix/secrets_test.sh
 bash solarmatrix/storage_test.sh
+bash solarmatrix/identity_test.sh
 bash solarmatrix/dts_test.sh
 bash solarmatrix/build-gates_test.sh
 ```
@@ -369,6 +430,12 @@ image and a fake `/proc/mounts`. The library's inputs are overridable for this:
 `SOLARMATRIX_MAPPER_DIR` (`/dev/mapper`), `SOLARMATRIX_MOUNT_POINT`
 (`/solarmatrix`), `SOLARMATRIX_LOCK` and `SOLARMATRIX_LOCK_TRIES`, alongside
 `SOLARMATRIX_SECRETS_DEV`.
+`identity_test.sh` runs the `solarmatrix-identity` init script through a
+stand-in for `/etc/rc.common`, with fake `logger` and `jsonfilter`, argv-logging
+wrappers for every other command and a fake `factory-secrets` image, and
+asserts on the written file, its mode, the log and that the WiFi key never
+appears in argv. `SOLARMATRIX_IDENTITY` and `SOLARMATRIX_IDENTITY_UID` override
+the file path and the directory owner it expects.
 `dts_test.sh` runs `openwrt-one-dts.py` against copies of the fork's and the
 pinned release's DTS: a clean patch, a refused second patch, and one broken
 NOR table per rule, in the source and, compiled with `dtc` (which it needs),
