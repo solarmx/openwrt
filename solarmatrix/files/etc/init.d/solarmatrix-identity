@@ -1,0 +1,77 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Writes the unit's identity for the controller on every boot: the serial, the
+# LAN WiFi factory default and the dev flag from the factory-secrets payload.
+# 99-solarmatrix-hardening cannot do this: as a uci-defaults script it runs
+# on NAND only after a config wipe, while /var/run is RAM and empty on every
+# boot.
+#
+#   {"serial":"…","lan_wifi":{"ssid":"…","key":"…"},"dev":true|false}
+#
+# Only a valid image yields a file; for any other state an old file is
+# removed, so the controller never runs on a stale identity. The WiFi key is
+# secret: it reaches jsonfilter and sed on stdin only, through the printf
+# builtin, never argv or the log, and lands in a file created under umask 077
+# and renamed into place.
+
+START=80
+USE_PROCD=1
+
+IDENTITY="${SOLARMATRIX_IDENTITY:-/var/run/solarmatrix/identity.json}"
+
+identity_crit() {
+	logger -t solarmatrix-identity -p daemon.crit "$1"
+	echo "solarmatrix-identity: $1" >&2
+}
+
+# identity_get JSON EXPR: prints the string JSON holds at EXPR, fed on stdin.
+identity_get() {
+	printf '%s' "$1" | jsonfilter -e "$2" 2>/dev/null
+}
+
+# identity_str VALUE: VALUE as the body of a JSON string. Control bytes would
+# need escapes this does not write, so a value holding one, or an empty
+# value, fails instead.
+identity_str() {
+	[ -n "$1" ] || return 1
+	[ "$(printf '%s' "$1" | LC_ALL=C tr -d '\040-\377' | LC_ALL=C wc -c | tr -d ' ')" = 0 ] || return 1
+	printf '%s' "$1" | sed 's/[\\"]/\\&/g'
+}
+
+start_service() {
+	local dev state json serial ssid key flag
+
+	. "${SOLARMATRIX_LIB:-/lib/solarmatrix}/secrets.sh"
+
+	rm -f "$IDENTITY" "$IDENTITY.new"
+
+	dev="$(sm_secrets_dev)" || dev=''
+	state="$(sm_secrets_state "$dev")"
+	[ "$state" = empty ] && return 0
+	if [ "$state" != valid ]; then
+		identity_crit "factory-secrets is $state; no identity for the controller"
+		return 1
+	fi
+
+	json="$(sm_secrets_json "$dev")"
+	if ! serial="$(identity_str "$(identity_get "$json" '@.serial')")" ||
+		! ssid="$(identity_str "$(identity_get "$json" '@.wifi.ssid')")" ||
+		! key="$(identity_str "$(identity_get "$json" '@.wifi.key')")"; then
+		identity_crit "factory-secrets lacks a usable serial, wifi.ssid or wifi.key; no identity for the controller"
+		return 1
+	fi
+	# Only a JSON boolean true marks a dev unit, as for the hardening's SSH.
+	flag=false
+	[ "$(printf '%s' "$json" | jsonfilter -t '@.dev' 2>/dev/null)" = boolean ] &&
+		[ "$(identity_get "$json" '@.dev')" = true ] && flag=true
+
+	if ! { mkdir -p "$(dirname "$IDENTITY")" &&
+		(umask 077 && printf '{"serial":"%s","lan_wifi":{"ssid":"%s","key":"%s"},"dev":%s}\n' \
+			"$serial" "$ssid" "$key" "$flag" > "$IDENTITY.new") &&
+		mv "$IDENTITY.new" "$IDENTITY"; }; then
+		rm -f "$IDENTITY.new"
+		identity_crit "could not write $IDENTITY"
+		return 1
+	fi
+}

@@ -24,6 +24,7 @@ OVERLAY_EXECUTABLES=(
     etc/uci-defaults/99-solarmatrix-hardening
     etc/hotplug.d/block/20-solarmatrix-nvme
     etc/init.d/solarmatrix-mount
+    etc/init.d/solarmatrix-identity
     etc/init.d/solarmatrix
     usr/sbin/solarmatrix-storage
 )
