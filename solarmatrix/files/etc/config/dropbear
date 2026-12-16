@@ -1,8 +1,10 @@
 # See https://openwrt.org/docs/guide-user/base-system/dropbear
 #
 # Shipped closed: nothing listens and no password is accepted until
-# /etc/uci-defaults/99-solarmatrix-hardening enables SSH on the NOR recovery
-# system. If that script never runs, SSH stays off.
+# /etc/uci-defaults/99-solarmatrix-hardening enables SSH, key-only and on lan
+# only, on the NOR recovery system and on NAND dev units ("dev": true in
+# factory-secrets; production units never carry it). Production NAND units
+# keep SSH off. If that script never runs, SSH stays off.
 config dropbear main
 	option enable '0'
 	option PasswordAuth 'off'

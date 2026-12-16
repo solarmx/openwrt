@@ -229,6 +229,11 @@ The posture, applied before dropbear (`START=19`) binds a socket:
 or a missing `dev` leave NAND without SSH. On NAND the provisioning key is never
 installed, whatever the state.
 
+`dev` is not signed: it is part of the `factory-secrets` payload, which the
+provisioning tool writes once per unit and which an OTA update or sysupgrade
+does not touch, so a unit keeps or lacks it for life. Production units are
+never provisioned with it.
+
 On NOR and on a NAND dev unit, `authorized_keys` is written first, and dropbear
 is enabled only after that write succeeded and the key-only settings have
 verifiably taken; otherwise it stays disabled, logged at `daemon.crit`. An
@@ -247,8 +252,8 @@ no password (the other lines are untouched, and the temp file is created
 `0600`), and `system.@system[0].ttylogin=1` is set. `uhttpd` is disabled if
 present, because it binds `0.0.0.0` and cannot be restricted to the LAN.
 
-WiFi: the payload's `wifi` is the factory default of the LAN AP,
-`wireless.default_radio1`, and nothing else. With a `valid` state it gets the
+WiFi: the payload's `wifi` (the SSID and key printed on the unit's label) is
+the factory default of the LAN AP, `wireless.default_radio1`, and nothing else. With a `valid` state it gets the
 payload's `ssid` and `key`, `encryption=psk2` and `disabled=0`, provided the
 SSID is 1–32 bytes with no control characters and the key is 8–63 printable
 ASCII characters or exactly 64 hex digits. Otherwise only `default_radio1` is
